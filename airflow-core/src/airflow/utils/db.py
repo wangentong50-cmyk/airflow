@@ -1642,37 +1642,58 @@ def _create_global_lock_postgresql(
         conn = bind
         owns_connection = False
 
+    lock_acquired = False
     try:
+        # lock_timeout is in seconds (as for MySQL GET_LOCK), but a bare number
+        # for PostgreSQL lock_timeout is milliseconds, so pass an explicit unit.
         if _USE_PSYCOPG3:
             conn.execute(
                 text("SELECT set_config('lock_timeout', :timeout, false)"),
-                {"timeout": str(lock_timeout)},
+                {"timeout": f"{int(lock_timeout)}s"},
             )
         else:
-            conn.execute(text("SET LOCK_TIMEOUT to :timeout"), {"timeout": lock_timeout})
+            conn.execute(text(f"SET LOCK_TIMEOUT to '{int(lock_timeout)}s'"))
         # The last statement run on this connection before the yield must have no bound parameter:
         # under psycopg3 a parameterized statement keeps its snapshot while the connection sits idle
         # in transaction, and CREATE INDEX CONCURRENTLY run by a migration in this process would
         # wait on it forever.
         conn.execute(text(f"SELECT pg_advisory_lock({int(lock.value)})"))
+        lock_acquired = True
 
         yield
     finally:
-        if _USE_PSYCOPG3:
-            conn.execute(text("SELECT set_config('lock_timeout', '0', false)"))
-        else:
-            conn.execute(text("SET LOCK_TIMEOUT TO DEFAULT"))
+        try:
+            if lock_acquired:
+                if _USE_PSYCOPG3:
+                    conn.execute(text("SELECT set_config('lock_timeout', '0', false)"))
+                else:
+                    conn.execute(text("SET LOCK_TIMEOUT TO DEFAULT"))
 
-        result = conn.execute(text("SELECT pg_advisory_unlock(:id)"), {"id": lock.value}).fetchone()
+                result = conn.execute(
+                    text("SELECT pg_advisory_unlock(:id)"), {"id": lock.value}
+                ).fetchone()
 
-        if result is None:
-            raise RuntimeError("Error releasing DB lock!")
-        (unlocked,) = result
-        if not unlocked:
-            raise RuntimeError("Error releasing DB lock!")
-
-        if owns_connection:
-            conn.close()
+                if result is None:
+                    raise RuntimeError("Error releasing DB lock!")
+                (unlocked,) = result
+                if not unlocked:
+                    raise RuntimeError("Error releasing DB lock!")
+            else:
+                # Taking the lock failed (e.g. lock_timeout expired): the
+                # transaction is aborted, so resetting lock_timeout or calling
+                # pg_advisory_unlock here would fail with "current transaction
+                # is aborted" and mask the real error. Roll back to clear the
+                # aborted transaction, then best-effort reset the session-level
+                # lock_timeout so a pooled connection does not keep it.
+                conn.rollback()
+                with contextlib.suppress(Exception):
+                    if _USE_PSYCOPG3:
+                        conn.execute(text("SELECT set_config('lock_timeout', '0', false)"))
+                    else:
+                        conn.execute(text("SET LOCK_TIMEOUT TO DEFAULT"))
+        finally:
+            if owns_connection:
+                conn.close()
 
 
 @contextlib.contextmanager

@@ -40,6 +40,7 @@ from airflow.utils.db import (
     AutocommitEngineForMySQL,
     DBLocks,
     LazySelectSequence,
+    _create_global_lock_postgresql,
     _get_alembic_config,
     _get_current_revision,
     _normalize_mysql_server_default,
@@ -716,3 +717,52 @@ class TestAutocommitEngineForMySQL:
         assert mock_settings.prepare_engine_args == original_prepare
         assert mock_settings.dispose_orm.call_count == 2
         assert mock_settings.configure_orm.call_count == 2
+
+
+class TestCreateGlobalLockPostgresql:
+    @pytest.mark.parametrize("use_psycopg3", [True, False])
+    def test_lock_timeout_passed_in_seconds(self, mocker, use_psycopg3):
+        mocker.patch("airflow.utils.db._USE_PSYCOPG3", use_psycopg3)
+        conn = mocker.MagicMock()
+        conn.execute.return_value.fetchone.return_value = (True,)
+        session = mocker.MagicMock()
+        session.get_bind.return_value.connect.return_value = conn
+
+        with _create_global_lock_postgresql(session, DBLocks.MIGRATIONS, 1800):
+            pass
+
+        statements = [str(call.args[0]) for call in conn.execute.call_args_list]
+        if use_psycopg3:
+            # Bare "1800" would be milliseconds for PostgreSQL lock_timeout.
+            assert conn.execute.call_args_list[0].args[1] == {"timeout": "1800s"}
+        else:
+            assert "1800s" in statements[0]
+        assert any("pg_advisory_unlock" in stmt for stmt in statements)
+        conn.rollback.assert_not_called()
+        conn.close.assert_called_once()
+
+    @pytest.mark.parametrize("use_psycopg3", [True, False])
+    def test_failed_lock_acquisition_does_not_mask_error(self, mocker, use_psycopg3):
+        mocker.patch("airflow.utils.db._USE_PSYCOPG3", use_psycopg3)
+        conn = mocker.MagicMock()
+
+        def execute(statement, *args, **kwargs):
+            if "pg_advisory_lock(" in str(statement):
+                raise RuntimeError("canceling statement due to lock timeout")
+            return mocker.MagicMock()
+
+        conn.execute.side_effect = execute
+        session = mocker.MagicMock()
+        session.get_bind.return_value.connect.return_value = conn
+
+        with (
+            pytest.raises(RuntimeError, match="lock timeout"),
+            _create_global_lock_postgresql(session, DBLocks.MIGRATIONS, 1800),
+        ):
+            pass
+
+        statements = [str(call.args[0]) for call in conn.execute.call_args_list]
+        # No unlock attempt on the aborted transaction; it is rolled back instead.
+        assert not any("pg_advisory_unlock" in stmt for stmt in statements)
+        conn.rollback.assert_called_once()
+        conn.close.assert_called_once()
