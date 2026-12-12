@@ -17,11 +17,11 @@
 # under the License.
 from __future__ import annotations
 
+
 import inspect
 import logging
 import os
 import re
-import shutil
 from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -90,7 +90,14 @@ class HdfsRemoteLogIO(LoggingMixin):  # noqa: D101
         if local_loc.is_file():
             self.hook.load_file(local_loc, remote_loc)
             if self.delete_local_copy:
-                shutil.rmtree(os.path.dirname(local_loc))
+                # Remove only this attempt's file: a retry may already be writing
+                # the next attempt's log in the same folder, and removing the
+                # whole folder would delete that log before it is uploaded.
+                local_loc.unlink(missing_ok=True)
+                try:
+                    os.rmdir(os.path.dirname(local_loc))
+                except OSError:
+                    pass  # folder not empty (e.g. next attempt's log) or already gone
 
     @cached_property
     def hook(self):

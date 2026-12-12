@@ -17,10 +17,10 @@
 # under the License.
 from __future__ import annotations
 
+
 import inspect
 import logging
 import os
-import shutil
 from collections.abc import Collection
 from functools import cached_property
 from pathlib import Path
@@ -121,7 +121,14 @@ class GCSRemoteLogIO(LoggingMixin):  # noqa: D101
             log = local_loc.read_text()
             has_uploaded = self.write(log, remote_loc)
             if has_uploaded and self.delete_local_copy:
-                shutil.rmtree(os.path.dirname(local_loc))
+                # Remove only this attempt's file: a retry may already be writing
+                # the next attempt's log in the same folder, and removing the
+                # whole folder would delete that log before it is uploaded.
+                local_loc.unlink(missing_ok=True)
+                try:
+                    os.rmdir(os.path.dirname(local_loc))
+                except OSError:
+                    pass  # folder not empty (e.g. next attempt's log) or already gone
             elif has_uploaded:
                 local_loc.write_text("")
 
