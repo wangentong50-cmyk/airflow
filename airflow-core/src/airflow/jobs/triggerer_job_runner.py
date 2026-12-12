@@ -2154,11 +2154,18 @@ class TriggerRunner:
                     details.get("is_asset_watcher", False) and saved_exc is not None
                 ):
                     if details["events"] == 0:
-                        self.log.error(
-                            "Trigger exited without sending an event. Dependent tasks will be failed.",
-                            name=details["name"],
-                            trigger_id=trigger_id,
-                        )
+                        if details.get("is_asset_watcher", False):
+                            self.log.error(
+                                "Watcher exited without sending an event.",
+                                name=details["name"],
+                                trigger_id=trigger_id,
+                            )
+                        else:
+                            self.log.error(
+                                "Trigger exited without sending an event. Dependent tasks will be failed.",
+                                name=details["name"],
+                                trigger_id=trigger_id,
+                            )
                     else:
                         self.log.error(
                             "Watcher exited with an error after sending an event.",
