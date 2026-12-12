@@ -714,6 +714,14 @@ class TriggerRunnerSupervisor(WatchedSubprocess):
     # positives on slow/cold-start hosts where startup can exceed the threshold.
     _last_runner_comms: float = attrs.field(init=False, default=math.inf)
     _runner_comms_silence_logged: bool = attrs.field(init=False, default=False)
+    # True while handle_events() is recording a burst of events the runner already sent.
+    # The supervisor is busy with the runner's own work then, so the silence watchdog in
+    # heartbeat() must not treat the elapsed time as the runner going silent.
+    _recording_trigger_events: bool = attrs.field(init=False, default=False)
+    # How often handle_events() heartbeats while recording a long burst, so a few
+    # thousand triggers firing at once cannot starve the job heartbeat and get the
+    # triggers reassigned to another triggerer mid-burst.
+    _event_heartbeat_interval: ClassVar[float] = 5.0
 
     decoder: ClassVar[TypeAdapter[ToTriggerSupervisor]] = TypeAdapter(ToTriggerSupervisor)
 
@@ -1108,7 +1116,9 @@ class TriggerRunnerSupervisor(WatchedSubprocess):
             self.runner_health_check_threshold > 0
             and elapsed > self.runner_health_check_threshold
             # The work of this loop since the sockets were last read can outlast the threshold on its
-            # own. The runner is not silent while a request from it is still waiting to be read.
+            # own. The runner is not silent while a request from it is still waiting to be read, nor
+            # while the supervisor is still recording a burst of events it already sent.
+            and not self._recording_trigger_events
             and not self._has_unread_runner_request()
         ):
             if not self._runner_comms_silence_logged:
@@ -1152,17 +1162,34 @@ class TriggerRunnerSupervisor(WatchedSubprocess):
 
     def handle_events(self):
         """Dispatch outbound events to the Trigger model which pushes them to the relevant task instances."""
-        while self.events:
-            entry = self.events.popleft()
-            # Tell the model to wake up its tasks
-            self.on_trigger_event(trigger_id=entry.trigger_id, event=entry.event)
-            # Only reached when on_trigger_event returned, i.e. the event was
-            # persisted; a raise above leaves the seq unconfirmed so the
-            # bound shared-stream advance fails out and the broker redelivers.
-            if entry.persist_seq is not None:
-                self.persisted_event_seqs.append(entry.persist_seq)
-            # Emit stat event
-            stats.incr("triggers.succeeded", tags=self._trigger_kind_tags(entry.trigger_id))
+        had_events = bool(self.events)
+        last_heartbeat = time.monotonic()
+        self._recording_trigger_events = True
+        try:
+            while self.events:
+                entry = self.events.popleft()
+                # Tell the model to wake up its tasks
+                self.on_trigger_event(trigger_id=entry.trigger_id, event=entry.event)
+                # Only reached when on_trigger_event returned, i.e. the event was
+                # persisted; a raise above leaves the seq unconfirmed so the
+                # bound shared-stream advance fails out and the broker redelivers.
+                if entry.persist_seq is not None:
+                    self.persisted_event_seqs.append(entry.persist_seq)
+                # Emit stat event
+                stats.incr("triggers.succeeded", tags=self._trigger_kind_tags(entry.trigger_id))
+                # Recording a burst can take far longer than the health-check
+                # threshold; heartbeat along the way instead of only after the
+                # whole queue is drained.
+                if self.events and time.monotonic() - last_heartbeat >= self._event_heartbeat_interval:
+                    self.heartbeat()
+                    last_heartbeat = time.monotonic()
+        finally:
+            self._recording_trigger_events = False
+            if had_events:
+                # The runner sent these events before the burst was recorded, so its
+                # silence clock starts when the supervisor goes back to servicing
+                # the sockets, not when the events arrived.
+                self._last_runner_comms = time.monotonic()
 
     def on_trigger_event(self, trigger_id: int, event: TriggerEvent) -> None:
         """Record that a trigger fired an event."""

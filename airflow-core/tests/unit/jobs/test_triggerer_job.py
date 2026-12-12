@@ -6078,6 +6078,41 @@ def test_handle_events_emits_team_name(jobless_supervisor, team_name, expected_t
             mock.call("triggers.succeeded", tags=expected_tags),
         ]
     )
+
+
+def test_handle_events_heartbeats_during_long_burst(supervisor_builder, mocker):
+    """Recording a burst heartbeats along the way instead of starving the job heartbeat.
+
+    The runner sent the events long before they finish recording, so the silence
+    watchdog must not suppress those heartbeats either.
+    """
+    supervisor = supervisor_builder()
+    perform_heartbeat_mock = mocker.patch(
+        "airflow.jobs.triggerer_job_runner.perform_heartbeat", autospec=True
+    )
+    monotonic = mocker.patch(
+        "airflow.jobs.triggerer_job_runner.time.monotonic", autospec=True, return_value=0.0
+    )
+    # The runner last spoke well beyond the watchdog threshold; the supervisor has
+    # been busy recording its events since.
+    supervisor._last_runner_comms = -9999.0
+    supervisor.events.extend(TriggerEventEntry(i, TriggerEvent(True), None) for i in (1, 2, 3))
+
+    def record_slowly(trigger_id, event):
+        monotonic.return_value += 10.0
+
+    with mock.patch.object(
+        TriggerRunnerSupervisor, "on_trigger_event", autospec=True, side_effect=record_slowly
+    ):
+        supervisor.handle_events()
+
+    assert len(supervisor.events) == 0
+    # One heartbeat after each of the first two events (the queue is empty after
+    # the third, so run_once's own heartbeat covers it).
+    assert perform_heartbeat_mock.call_count == 2
+    assert supervisor._runner_comms_silence_logged is False
+    # The silence clock restarts when recording finishes.
+    assert supervisor._last_runner_comms == monotonic.return_value
     assert mock_incr.call_count == 2
 
 
