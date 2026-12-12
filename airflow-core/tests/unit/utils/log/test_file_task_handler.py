@@ -296,6 +296,46 @@ class TestFileTaskHandlerExecutorLogs:
         assert metadata == {"end_of_log": False, "log_pos": 1}
 
 
+
+class TestFileTaskHandlerKeptLocalLogs:
+    """A local log kept after a failed remote upload must still reach the log page."""
+
+    def test_finished_task_merges_kept_local_logs_with_remote_copy(self):
+        handler = FileTaskHandler(base_log_folder="")
+        ti = MagicMock()
+        ti.state = TaskInstanceState.SUCCESS
+        ti.try_number = 1
+        before = '{"timestamp": "2026-01-01T00:00:00Z", "event": "before defer"}'
+        after = '{"timestamp": "2026-01-01T00:01:00Z", "event": "after resume"}'
+        with (
+            patch.object(handler, "_render_filename", return_value="dag/run/task/1.log"),
+            patch.object(
+                handler,
+                "_read_remote_logs",
+                return_value=(["remote source"], [convert_list_to_stream([before])]),
+            ),
+            patch.object(
+                handler,
+                "_read_from_local",
+                return_value=(["local source"], [convert_list_to_stream([before, after])]),
+            ) as read_from_local,
+            patch.object(handler, "_read_from_logs_server", return_value=([], [])) as read_from_logs_server,
+        ):
+            logs, metadata = handler._read(ti=ti, try_number=1)
+
+        read_from_local.assert_called_once()
+        read_from_logs_server.assert_not_called()
+        assert extract_events(logs, skip_source_info=False) == [
+            "::group::Log message source details",
+            "remote source",
+            "local source",
+            "::endgroup::",
+            "before defer",
+            "after resume",
+        ]
+        assert metadata == {"end_of_log": True}
+
+
 @patch("requests.get", autospec=True)
 def test_fetch_logs_from_service_sends_extra_headers_with_its_timeout(requests_get):
     fetch_logs_from_service("http://h:8794/log/f.log", "f.log", headers={"Range": "bytes=-100"}, timeout=2)
