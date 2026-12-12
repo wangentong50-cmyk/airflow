@@ -192,6 +192,9 @@ _USER_ACTION_CANCEL_MSG = "__airflow_user_action__"
 # Private sentinel passed as the cancel message when a trigger's row moved to another triggerer, so
 # run_trigger() drops it locally without invoking on_kill()
 _REASSIGNED_CANCEL_MSG = "__airflow_reassigned__"
+# Private sentinel passed as the cancel message when a trigger already fired its event, so
+# run_trigger() drops it locally without invoking on_kill()
+_FIRED_CANCEL_MSG = "__airflow_fired__"
 
 _ON_CANCEL_TIMEOUT: int = conf.getint("triggerer", "on_kill_timeout", fallback=30)
 # The margin past on_kill_timeout covers the log call before on_kill() and the trigger's cleanup()
@@ -2105,7 +2108,17 @@ class TriggerRunner:
                     now = time.monotonic()
                     delivered_at = self._cancel_delivered_at.get(trigger_id)
                     if delivered_at is None or now - delivered_at >= _CANCEL_REDELIVERY_DELAY:
-                        self.triggers[trigger_id]["task"].cancel(cancel_msg)
+                        msg = cancel_msg
+                        details = self.triggers[trigger_id]
+                        if (
+                            cancel_msg == _USER_ACTION_CANCEL_MSG
+                            and details["events"] > 0
+                            and not details.get("is_asset_watcher", False)
+                        ):
+                            # The trigger already fired: its row is gone because the
+                            # task resumed, not because a user acted on it.
+                            msg = _FIRED_CANCEL_MSG
+                        details["task"].cancel(msg)
                         self._cancel_delivered_at[trigger_id] = now
                 await asyncio.sleep(0)
 
@@ -2392,6 +2405,10 @@ class TriggerRunner:
                 if e.args and e.args[0] == _REASSIGNED_CANCEL_MSG:
                     await self.log.ainfo(
                         "Trigger reassigned to another triggerer, dropping it without on_kill", name=name
+                    )
+                elif e.args and e.args[0] == _FIRED_CANCEL_MSG:
+                    await self.log.ainfo(
+                        "Trigger already fired an event, dropping it without on_kill", name=name
                     )
                 elif e.args and e.args[0] == _USER_ACTION_CANCEL_MSG:
                     await self.log.ainfo("Trigger cancelled by user action, invoking on_kill", name=name)
