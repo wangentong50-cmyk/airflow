@@ -68,6 +68,23 @@ class AirflowSecretsBackendAccessDenied(PermissionError):
     """
 
 
+class AirflowSyncCommsFromAsyncContextError(RuntimeError):
+    """
+    Sync supervisor comms attempted from an async context that cannot bridge to it.
+
+    Raised when a sync SDK method (e.g. ``Connection.get()`` / ``Variable.get()``)
+    is called from a trigger's ``async def run()`` while the greenback portal is
+    disabled (``AIRFLOW_DISABLE_GREENBACK_PORTAL``), so the sync call cannot be
+    teleported back into the running event loop.
+
+    Distinct from a generic ``RuntimeError`` so the secrets-backend dispatcher
+    loops can re-raise only this signal instead of treating it as "this backend
+    doesn't have it" and ending with a misleading not-found error for a
+    connection or variable that exists. Subclasses ``RuntimeError`` to preserve
+    the type direct callers of the comms layer already see.
+    """
+
+
 class AirflowDagCycleException(AirflowException):
     """Raise when there is a cycle in Dag definition."""
 

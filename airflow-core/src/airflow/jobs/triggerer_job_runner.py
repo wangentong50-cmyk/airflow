@@ -79,6 +79,7 @@ from airflow.observability.metrics import stats_utils
 from airflow.sdk._shared.secrets_masker import redact  # noqa: SDK001
 from airflow.sdk.bases.xcom import _current_trigger_ti
 from airflow.sdk.definitions.asset import Asset
+from airflow.sdk.exceptions import AirflowSyncCommsFromAsyncContextError
 from airflow.sdk.execution_time import supervisor
 from airflow.sdk.execution_time.comms import (
     AssetStateStoreResult,
@@ -1759,7 +1760,7 @@ class TriggerCommsDecoder(CommsDecoder[ToTriggerRunner, ToTriggerSupervisor]):
             # here because .result() blocks the thread the event loop runs on.
             # greenback.await_() teleports the coroutine back into the running loop instead.
             if not greenback.has_portal():
-                raise RuntimeError(
+                raise AirflowSyncCommsFromAsyncContextError(
                     "Sync SDK methods (e.g. get_connection(), get_variable()) cannot be called "
                     "from a trigger's async def run() when AIRFLOW_DISABLE_GREENBACK_PORTAL is "
                     "set. Either remove that environment variable, or use the async equivalent "

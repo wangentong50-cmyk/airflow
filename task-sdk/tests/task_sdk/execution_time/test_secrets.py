@@ -25,7 +25,11 @@ import pytest
 
 from airflow.sdk.api.datamodels._generated import ConnectionResponse
 from airflow.sdk.configuration import clear_secrets_backends_cache, ensure_secrets_loaded
-from airflow.sdk.exceptions import AirflowSecretsBackendAccessDenied, ErrorType
+from airflow.sdk.exceptions import (
+    AirflowSecretsBackendAccessDenied,
+    AirflowSyncCommsFromAsyncContextError,
+    ErrorType,
+)
 from airflow.sdk.execution_time.comms import ConnectionResult, ErrorResponse, VariableResult
 from airflow.sdk.execution_time.secrets import (
     _SERVER_DEFAULT_SECRETS_SEARCH_PATH,
@@ -113,6 +117,26 @@ class TestExecutionAPISecretsBackend:
 
         # Should return None on exception to allow fallback to other backends
         assert value is None
+
+    @pytest.mark.parametrize(
+        "method,args", [("get_connection", ("test_conn",)), ("get_variable", ("test_var",))]
+    )
+    def test_sync_comms_from_async_context_raises(self, mock_supervisor_comms, method, args):
+        """The greenback-portal-disabled error must not be swallowed as "not found".
+
+        With ``AIRFLOW_DISABLE_GREENBACK_PORTAL`` set, a trigger calling the sync
+        ``Connection.get()`` / ``Variable.get()`` gets this error from supervisor
+        comms. Returning None here surfaces as "conn_id isn't defined" /
+        "Variable not found" for values that exist, with nothing naming the
+        portal setting or the async alternative.
+        """
+        mock_supervisor_comms.send.side_effect = AirflowSyncCommsFromAsyncContextError(
+            "Sync SDK methods cannot be called from a trigger's async def run() "
+            "when AIRFLOW_DISABLE_GREENBACK_PORTAL is set."
+        )
+        backend = ExecutionAPISecretsBackend()
+        with pytest.raises(AirflowSyncCommsFromAsyncContextError, match="AIRFLOW_DISABLE_GREENBACK_PORTAL"):
+            getattr(backend, method)(*args)
 
     def test_get_conn_value_not_implemented(self):
         """Test that get_conn_value raises NotImplementedError."""
@@ -263,6 +287,70 @@ class TestDispatcherRefusesFallbackOnDeny:
 
         later_backend.aget_connection.assert_not_called()
         later_backend.get_connection.assert_not_called()
+
+
+class TestDispatcherRefusesFallbackOnSyncCommsFromAsyncContext:
+    """End-to-end: the dispatcher must surface the portal-disabled error, not "not found".
+
+    A backend-level raise is not enough on its own — the outer ``except Exception:``
+    in ``context._get_connection`` / ``_get_variable`` previously swallowed the
+    trigger runner's error, tried the remaining backends, and ended with
+    "conn_id isn't defined" / "Variable not found" for values that exist.
+    These tests pin the dispatcher behaviour by inserting a spy backend AFTER
+    ``ExecutionAPISecretsBackend`` and asserting it is never called.
+    """
+
+    def _portal_error(self):
+        return AirflowSyncCommsFromAsyncContextError(
+            "Sync SDK methods (e.g. get_connection(), get_variable()) cannot be called "
+            "from a trigger's async def run() when AIRFLOW_DISABLE_GREENBACK_PORTAL is "
+            "set. Either remove that environment variable, or use the async equivalent "
+            "(e.g. aget_connection(), aget_variable())."
+        )
+
+    def test_get_connection_surfaces_portal_error(self, mock_supervisor_comms, monkeypatch):
+        from unittest.mock import MagicMock
+
+        from airflow.sdk.execution_time import context as ctx_module
+
+        mock_supervisor_comms.send.side_effect = self._portal_error()
+
+        later_backend = MagicMock(name="LaterBackend")
+        later_backend.get_connection.return_value = MagicMock(name="leaked_conn")
+
+        monkeypatch.setattr(
+            "airflow.sdk.execution_time.supervisor.ensure_secrets_backend_loaded",
+            lambda: [ExecutionAPISecretsBackend(), later_backend],
+        )
+
+        with pytest.raises(
+            AirflowSyncCommsFromAsyncContextError, match="AIRFLOW_DISABLE_GREENBACK_PORTAL"
+        ):
+            ctx_module._get_connection("my_conn")
+
+        later_backend.get_connection.assert_not_called()
+
+    def test_get_variable_surfaces_portal_error(self, mock_supervisor_comms, monkeypatch):
+        from unittest.mock import MagicMock
+
+        from airflow.sdk.execution_time import context as ctx_module
+
+        mock_supervisor_comms.send.side_effect = self._portal_error()
+
+        later_backend = MagicMock(name="LaterBackend")
+        later_backend.get_variable.return_value = "leaked-value"
+
+        monkeypatch.setattr(
+            "airflow.sdk.execution_time.supervisor.ensure_secrets_backend_loaded",
+            lambda: [ExecutionAPISecretsBackend(), later_backend],
+        )
+
+        with pytest.raises(
+            AirflowSyncCommsFromAsyncContextError, match="AIRFLOW_DISABLE_GREENBACK_PORTAL"
+        ):
+            ctx_module._get_variable("my_var", deserialize_json=False)
+
+        later_backend.get_variable.assert_not_called()
 
 
 class TestContextDetection:

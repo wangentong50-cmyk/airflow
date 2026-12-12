@@ -21,7 +21,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from airflow.sdk.bases.secrets_backend import BaseSecretsBackend
-from airflow.sdk.exceptions import AirflowSecretsBackendAccessDenied
+from airflow.sdk.exceptions import (
+    AirflowSecretsBackendAccessDenied,
+    AirflowSyncCommsFromAsyncContextError,
+)
 
 if TYPE_CHECKING:
     from airflow.sdk import Connection
@@ -76,6 +79,10 @@ class ExecutionAPISecretsBackend(BaseSecretsBackend):
         :raises AirflowSecretsBackendAccessDenied: when the Execution API explicitly denies access
             (401/403). Subclasses ``PermissionError``. The secrets-backend dispatcher must not fall
             through to an unauthenticated backend in that case.
+        :raises AirflowSyncCommsFromAsyncContextError: when called synchronously
+            from an async context that cannot bridge to supervisor comms (e.g. a
+            trigger with the greenback portal disabled). Returning None would
+            surface as a misleading "connection isn't defined" error.
         """
         from airflow.sdk.execution_time.comms import ErrorResponse, GetConnection
         from airflow.sdk.execution_time.context import _process_connection_result_conn
@@ -92,8 +99,10 @@ class ExecutionAPISecretsBackend(BaseSecretsBackend):
 
             # Convert ExecutionAPI response to SDK Connection
             return _process_connection_result_conn(msg)
-        except AirflowSecretsBackendAccessDenied:
-            # Re-raise so the dispatcher does NOT fall through.
+        except (AirflowSecretsBackendAccessDenied, AirflowSyncCommsFromAsyncContextError):
+            # Re-raise so the dispatcher does NOT fall through. The sync-comms
+            # error (greenback portal disabled in a trigger) is not a
+            # "not found in this backend" signal either.
             raise
         except Exception:
             # If SUPERVISOR_COMMS fails for any non-authz reason, return None
@@ -111,6 +120,10 @@ class ExecutionAPISecretsBackend(BaseSecretsBackend):
         :raises AirflowSecretsBackendAccessDenied: when the Execution API explicitly denies access
             (401/403). Subclasses ``PermissionError``. The secrets-backend dispatcher must not fall
             through to an unauthenticated backend in that case.
+        :raises AirflowSyncCommsFromAsyncContextError: when called synchronously
+            from an async context that cannot bridge to supervisor comms (e.g. a
+            trigger with the greenback portal disabled). Returning None would
+            surface as a misleading "variable not found" error.
         """
         from airflow.sdk.execution_time.comms import ErrorResponse, GetVariable, VariableResult
         from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
@@ -128,7 +141,7 @@ class ExecutionAPISecretsBackend(BaseSecretsBackend):
             if isinstance(msg, VariableResult):
                 return msg.value
             return None
-        except AirflowSecretsBackendAccessDenied:
+        except (AirflowSecretsBackendAccessDenied, AirflowSyncCommsFromAsyncContextError):
             raise
         except Exception:
             # If SUPERVISOR_COMMS fails for any non-authz reason, return None
@@ -158,7 +171,7 @@ class ExecutionAPISecretsBackend(BaseSecretsBackend):
 
             # Convert ExecutionAPI response to SDK Connection
             return _process_connection_result_conn(msg)
-        except AirflowSecretsBackendAccessDenied:
+        except (AirflowSecretsBackendAccessDenied, AirflowSyncCommsFromAsyncContextError):
             raise
         except Exception:
             # If SUPERVISOR_COMMS fails for any non-authz reason, return None
@@ -189,7 +202,7 @@ class ExecutionAPISecretsBackend(BaseSecretsBackend):
             if isinstance(msg, VariableResult):
                 return msg.value
             return None
-        except AirflowSecretsBackendAccessDenied:
+        except (AirflowSecretsBackendAccessDenied, AirflowSyncCommsFromAsyncContextError):
             raise
         except Exception:
             # If SUPERVISOR_COMMS fails for any non-authz reason, return None
