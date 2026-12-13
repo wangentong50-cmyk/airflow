@@ -22,6 +22,8 @@ import ast
 import json
 import os
 import shutil
+import signal
+import subprocess
 import sys
 from argparse import Namespace
 from contextlib import contextmanager
@@ -1271,3 +1273,30 @@ def test_should_enable_hot_reload(dev_flag, env_var, expected):
 
     with mock.patch.dict(os.environ, env, clear=True):
         assert cli.should_enable_hot_reload(args) is expected
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires os.fork")
+def test_sigint_handler_exits_when_signal_arrives_in_fork_callback():
+    """SIGTERM raised inside an at-fork callback must not be swallowed.
+
+    ``sys.exit`` raises ``SystemExit``, which CPython reports as
+    "Exception ignored" and drops when it is raised inside a fork callback,
+    so a worker signalled during startup kept running. Run the handler in a
+    subprocess because it exits the process.
+    """
+    script = (
+        "import os, signal\n"
+        "from airflow.utils.cli import sigint_handler\n"
+        "signal.signal(signal.SIGTERM, sigint_handler)\n"
+        "os.register_at_fork(after_in_parent=lambda: signal.raise_signal(signal.SIGTERM))\n"
+        "pid = os.fork()\n"
+        "if pid == 0:\n"
+        "    os._exit(0)\n"
+        "os.waitpid(pid, 0)\n"
+        "print('still running')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=60, check=False
+    )
+    assert result.returncode == 0
+    assert "still running" not in result.stdout

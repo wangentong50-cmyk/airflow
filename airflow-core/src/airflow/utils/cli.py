@@ -728,8 +728,18 @@ def sigint_handler(sig, frame):
     Return without error on SIGINT or SIGTERM signals in interactive command mode.
 
     e.g. CTRL+C or kill <PID>
+
+    Exit with ``os._exit`` rather than ``sys.exit``: if the signal arrives
+    while CPython is running a fork callback (e.g. ``logging._releaseLock``)
+    or a weakref callback during startup, the ``SystemExit`` raised by
+    ``sys.exit`` is reported as "Exception ignored" and swallowed, so the
+    process keeps running and the signal is lost. This handler is only the
+    startup/interactive fallback -- long-running components such as the
+    scheduler, triggerer and Celery worker install their own handlers once
+    they are up -- so exiting immediately, without running cleanup that
+    could itself be interrupted, is safe here.
     """
-    sys.exit(0)
+    os._exit(0)
 
 
 def sigquit_handler(sig, frame):
